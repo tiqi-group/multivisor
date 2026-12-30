@@ -8,21 +8,24 @@ import weakref
 from blinker import signal
 
 try:
-    from ConfigParser import SafeConfigParser
+    from ConfigParser import SafeConfigParser as ConfigParser
 except ImportError:
-    from configparser import RawConfigParser as SafeConfigParser
+    from configparser import ConfigParser
 
-import zerorpc
-from gevent import spawn, sleep, joinall
-from supervisor.xmlrpc import Faults
+import gevent
+import zmq.green as zmq
+from gevent import joinall, sleep, spawn
 from supervisor.states import RUNNING_STATES
+from supervisor.xmlrpc import Faults
 
-from .util import sanitize_url, filter_patterns, parse_dict
+from . import circus, zerorpc
+from .util import filter_patterns, parse_dict, sanitize_url
 
 log = logging.getLogger("multivisor")
 
 
 class Supervisor(dict):
+
     Null = {
         "identification": None,
         "api_version": None,
@@ -41,9 +44,38 @@ class Supervisor(dict):
         addr = sanitize_url(url, protocol="tcp", host=name, port=9002)
         self.address = addr["url"]
         self.host = self["host"] = addr["host"]
-        self.server = zerorpc.Client(self.address)
+        self.server = self._create_client()
         # fill supervisor info before events start coming in
         self.event_loop = spawn(self.run)
+
+    def _create_client(self):
+        """Create a zerorpc client, throttling zmq's own internal reconnect.
+
+        A zmq DEALER socket retries a dead TCP connection on its own, at
+        the C level, independently of our Python-level retry/backoff loop
+        - by default every ~100ms, for as long as the socket exists. With
+        many unreachable hosts this alone can generate a very high rate of
+        connect() syscalls and CPU usage, regardless of how rarely we
+        recreate the zerorpc.Client wrapper. Slow it down to match our own
+        MIN/MAX_RETRY_DELAY instead of leaving it at zmq's aggressive
+        default.
+
+        Also set LINGER=0. zmq's default LINGER is -1 (infinite): close()
+        on a socket with unacknowledged queued data (e.g. a handshake sent
+        to a host that never replies) doesn't actually release the fd -
+        libzmq defers it until that data is flushed, which for a dead peer
+        never happens. That silently leaks the fd on every close() even
+        though the call itself never raises, so there's nothing to warn
+        about. LINGER=0 makes close() drop any unsent data and release the
+        fd immediately instead.
+        """
+        client = zerorpc.Client()
+        socket = client._events._socket
+        socket.setsockopt(zmq.RECONNECT_IVL, self.MIN_RETRY_DELAY * 1000)
+        socket.setsockopt(zmq.RECONNECT_IVL_MAX, self.MAX_RETRY_DELAY * 1000)
+        socket.setsockopt(zmq.LINGER, 0)
+        client.connect(self.address)
+        return client
 
     def __repr__(self):
         return "{}(name={})".format(self.__class__.__name__, self.name)
@@ -54,9 +86,14 @@ class Supervisor(dict):
         other_p = other.pop("processes")
         return this == other and list(this_p.keys()) == list(other_p.keys())
 
+    MIN_RETRY_DELAY = 10
+    MAX_RETRY_DELAY = 60
+
     def run(self):
         last_retry = time.time()
+        retry_delay = self.MIN_RETRY_DELAY
         while True:
+            connected_at = time.time()
             try:
                 self.log.info("(re)initializing...")
                 self.refresh()
@@ -72,11 +109,56 @@ class Supervisor(dict):
             except Exception as err:
                 self.log.warning("Unexpected error %r", err)
             finally:
+                # A flapping host that connects and drops again right
+                # away would otherwise reset the backoff to MIN_RETRY_DELAY
+                # on every cycle (any successful pass through the try
+                # block resets it), defeating the backoff entirely. Only
+                # treat the connection as healthy - and reset the backoff -
+                # if it stayed up for a meaningful amount of time; a short
+                # lived connection instead keeps escalating the delay.
+                if time.time() - connected_at >= self.MIN_RETRY_DELAY:
+                    retry_delay = self.MIN_RETRY_DELAY
+                else:
+                    retry_delay = min(retry_delay * 2, self.MAX_RETRY_DELAY)
                 curr_time = time.time()
                 delta = curr_time - last_retry
-                if delta < 10:
-                    sleep(10 - delta)
+                if delta < retry_delay:
+                    sleep(retry_delay - delta)
                 last_retry = time.time()
+                self.reconnect()
+
+    def reconnect(self):
+        """Replace the client so the next attempt dials a fresh connection.
+
+        When the remote host reboots, the established connection dies
+        without a RST/FIN reaching us: TCP stays half-open forever and
+        zmq never re-dials, so every retry runs into the same dead pipe
+        and the supervisor stays offline until multivisor is restarted.
+
+        zerorpc.Client.close() tears down the multiplexer (killing its
+        dispatcher greenlet) and only then closes the underlying zmq
+        socket, with no try/finally between the two steps. If killing
+        the greenlet ever raises - or simply hangs, since Greenlet.kill()
+        blocks indefinitely by default waiting for the greenlet to die -
+        the socket and its fd(s) never get released, so both steps are
+        closed independently here, bounded by a timeout, to make sure the
+        socket always goes away even if the multiplexer teardown fails or
+        gets stuck.
+        """
+        old_server, self.server = self.server, self._create_client()
+        try:
+            with gevent.Timeout(5):
+                zerorpc.core.ClientBase.close(old_server)
+        except gevent.Timeout:
+            self.log.warning(
+                "timed out waiting for stale client's channel dispatcher to stop"
+            )
+        except Exception:
+            self.log.warning("error closing stale client multiplexer", exc_info=True)
+        try:
+            zerorpc.core.SocketBase.close(old_server)
+        except Exception:
+            self.log.warning("error closing stale client socket", exc_info=True)
 
     def handle_event(self, event):
         name = event["eventname"]
@@ -110,6 +192,9 @@ class Supervisor(dict):
         for proc in procInfo:
             process = Process(self, parse_dict(proc))
             processes[process["uid"]] = process
+        circus_url = os.environ.get("MULTIVISOR_CIRCUS_URL")
+        if circus_url:
+            circus.enrich_processes(processes.values(), circus_url)
         return info
 
     def update_info(self, info):
@@ -128,7 +213,7 @@ class Supervisor(dict):
     def refresh(self):
         try:
             info = self.read_info()
-        except:
+        except BaseException:
             info = self.create_base_info()
             raise
         finally:
@@ -226,6 +311,7 @@ class Supervisor(dict):
 
 
 class Process(dict):
+
     Null = {"running": False, "pid": None, "state": None, "statename": "UNKNOWN"}
 
     def __init__(self, supervisor, *args, **kwargs):
@@ -237,7 +323,7 @@ class Process(dict):
         full_name = self.get("group", "") + ":" + self.get("name", "")
         uid = "{}:{}".format(supervisor_name, full_name)
         self.log = log.getChild(uid)
-        self.supervisor: Supervisor = weakref.proxy(supervisor)
+        self.supervisor = weakref.proxy(supervisor)
         self["full_name"] = full_name
         self["running"] = self["state"] in RUNNING_STATES
         self["supervisor"] = supervisor_name
@@ -293,7 +379,7 @@ class Process(dict):
     def start(self):
         try:
             self.server.startProcess(self.full_name, False, timeout=30)
-        except:
+        except Exception:
             message = "Error trying to start {}!".format(self)
             error(message)
             self.log.exception(message)
@@ -301,7 +387,7 @@ class Process(dict):
     def stop(self):
         try:
             self.server.stopProcess(self.full_name)
-        except:
+        except Exception:
             message = "Failed to stop {}".format(self["uid"])
             warning(message)
             self.log.exception(message)
@@ -330,14 +416,13 @@ class Process(dict):
 
 
 def load_config(config_file):
-    parser = SafeConfigParser()
+    parser = ConfigParser(interpolation=None)
     parser.read(config_file)
     dft_global = dict(name="multivisor")
 
     supervisors = {}
     config = dict(dft_global, supervisors=supervisors)
     config.update(parser.items("global"))
-    tasks = []
     for section in parser.sections():
         if not section.startswith("supervisor:"):
             continue
@@ -406,7 +491,7 @@ class Multivisor(object):
         return self.config
 
     @property
-    def supervisors(self) -> dict[str, Supervisor]:
+    def supervisors(self):
         return self.config["supervisors"]
 
     @property
@@ -431,7 +516,7 @@ class Multivisor(object):
         tasks = [spawn(supervisor.refresh) for supervisor in self.supervisors.values()]
         joinall(tasks)
 
-    def get_supervisor(self, name) -> Supervisor:
+    def get_supervisor(self, name):
         return self.supervisors[name]
 
     def get_process(self, uid):

@@ -1,13 +1,10 @@
-import re
 import fnmatch
+import re
 
 try:
     from collections import abc
 except ImportError:
     import collections as abc
-
-import six
-
 
 _PROTO_RE_STR = r"(?P<protocol>\w+)\://"
 _HOST_RE_STR = r"?P<host>([\w\-_]+\.)*[\w\-_]+|\*"
@@ -67,7 +64,7 @@ def parse_obj(obj):
     `obj` can be any objects, including list and dictionary"""
     if isinstance(obj, bytes):
         return obj.decode()
-    elif isinstance(obj, six.text_type):
+    elif isinstance(obj, str):
         return obj
     elif isinstance(obj, abc.Mapping):
         return {parse_obj(k): parse_obj(v) for k, v in obj.items()}

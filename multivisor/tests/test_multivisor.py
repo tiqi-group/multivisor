@@ -1,8 +1,10 @@
+import contextlib
+from time import sleep
+
 import pytest
 
-from tests.conftest import *
+from tests.conftest import *  # noqa: F401,F403 (fixtures)
 from tests.functions import assert_fields_in_object
-import contextlib
 
 
 @pytest.mark.usefixtures("supervisor_test001")
@@ -142,6 +144,17 @@ def test_get_process(multivisor_instance):
 @pytest.mark.usefixtures("supervisor_test001")
 def test_use_authentication(multivisor_instance):
     assert not multivisor_instance.use_authentication
+
+
+@pytest.mark.usefixtures("supervisor_test001")
+def test_reconnect_replaces_client(multivisor_instance):
+    supervisor = multivisor_instance.get_supervisor("test001")
+    stale = supervisor.server
+    supervisor.reconnect()
+    assert supervisor.server is not stale
+    info = supervisor.read_info()
+    assert info["running"]
+    assert len(info["processes"]) == 10
 
 
 @pytest.mark.usefixtures("supervisor_test001")
