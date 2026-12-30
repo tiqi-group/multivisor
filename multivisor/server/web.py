@@ -3,51 +3,35 @@ import functools
 from blinker import signal
 from gevent.monkey import patch_all
 
+patch_all(thread=False)
 
-import os
 import logging
+import os
 
+from flask import (
+    Flask,
+    Response,
+    json,
+    jsonify,
+    render_template,
+    request,
+    send_from_directory,
+    session,
+)
 from gevent import queue, sleep
 from gevent.pywsgi import WSGIServer
-from flask import Flask, render_template, Response, request, json, jsonify, session
 from werkzeug.debug import DebuggedApplication
-from werkzeug.serving import run_with_reloader
+from werkzeug.serving import run_simple
 
+from multivisor.multivisor import Multivisor
 from multivisor.signals import SIGNALS
 from multivisor.util import sanitize_url
-from multivisor.multivisor import Multivisor
-from .util import is_login_valid, login_required
 
-patch_all(thread=False)
+from .util import is_login_valid, login_required
 
 log = logging.getLogger("multivisor")
 
-
-class Dispatcher(object):
-    def __init__(self):
-        self.clients = []
-        for signal_name in SIGNALS:
-            signal(signal_name).connect(self.on_multivisor_event)
-
-    def add_listener(self, client):
-        self.clients.append(client)
-
-    def remove_listener(self, client):
-        self.clients.remove(client)
-
-    def on_multivisor_event(self, signal, payload):
-        data = json.dumps(dict(payload=payload, event=signal))
-        event = f"data: {data}\n\n"
-        for client in self.clients:
-            client.put(event)
-
-
-class ExtendedFlask(Flask):
-    multivisor: Multivisor
-    dispatcher: Dispatcher
-
-
-app = ExtendedFlask(__name__, static_folder="./dist/static", template_folder="./dist")
+app = Flask(__name__, static_folder="./dist/assets", template_folder="./dist")
 
 
 @app.route("/api/admin/reload")
@@ -121,7 +105,7 @@ def shutdown_supervisor():
 @login_required(app)
 def restart_process():
     patterns = request.form["uid"].split(",")
-    procs = app.multivisor.restart_processes(*patterns)
+    app.multivisor.restart_processes(*patterns)
     return "OK"
 
 
@@ -167,13 +151,13 @@ def process_log_tail(stream, uid):
         tail = server.tailProcessStderrLog
 
     def event_stream():
-        i, offset, length = 0, 0, 2**12
+        i, offset, length = 0, 0, 2 ** 12
         while True:
             data = tail(pname, offset, length)
             log, offset, overflow = data
             # don't care about overflow in first log message
             if overflow and i:
-                length = min(length * 2, 2**14)
+                length = min(length * 2, 2 ** 14)
             else:
                 data = json.dumps(dict(message=log, size=offset))
                 yield "data: {}\n\n".format(data)
@@ -218,17 +202,43 @@ def stream():
     def event_stream():
         client = queue.Queue()
         app.dispatcher.add_listener(client)
-        for event in client:
-            yield event
-        app.dispatcher.remove_listener(client)
+        try:
+            for event in client:
+                yield event
+        finally:
+            app.dispatcher.remove_listener(client)
 
     return Response(event_stream(), mimetype="text/event-stream")
+
+
+@app.route("/favicon.ico")
+def favicon():
+    return send_from_directory(app.template_folder, "favicon.ico")
 
 
 @app.route("/", defaults={"path": ""})
 @app.route("/<path:path>")
 def catch_all(path):
     return render_template("index.html")
+
+
+class Dispatcher(object):
+    def __init__(self):
+        self.clients = []
+        for signal_name in SIGNALS:
+            signal(signal_name).connect(self.on_multivisor_event)
+
+    def add_listener(self, client):
+        self.clients.append(client)
+
+    def remove_listener(self, client):
+        self.clients.remove(client)
+
+    def on_multivisor_event(self, signal, payload):
+        data = json.dumps(dict(payload=payload, event=signal))
+        event = "data: {0}\n\n".format(data)
+        for client in self.clients:
+            client.put(event)
 
 
 def set_secret_key():
@@ -262,7 +272,7 @@ def run_with_reloader_if_debug(func):
     def wrapper_login_required(*args, **kwargs):
         if not app.debug:
             return func(*args, **kwargs)
-        return run_with_reloader(func, *args, **kwargs)
+        return run_simple(func, *args, **kwargs, use_reloader=True)
 
     return wrapper_login_required
 

@@ -1,0 +1,68 @@
+[workspace]
+authors = ["Tiago Coutinho <coutinhotiago@gmail.com>", "Samuel Debionne <samuel.debionne@gmail.com>"]
+channels = ["conda-forge"]
+name = "multivisor"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[feature.backend.dependencies]
+flask = "*"
+flask_cors = "*"
+werkzeug = "*"
+blinker = "*"
+gevent = ">=1.3"
+pyzmq = "*"
+msgpack-python = "*"
+supervisor = "*"
+
+[feature.backend.tasks]
+dev-backend = "python -m multivisor.server.web -c examples/full_example/multivisor.conf"
+
+[feature.frontend.dependencies]
+nodejs = "*"
+
+[feature.frontend.tasks]
+build-frontend = "npm audit fix && npm run build"
+dev-frontend = "npm run dev"
+test-frontend = "npm test"
+
+[feature.demo.dependencies]
+supervisor = "*"
+
+[feature.demo.pypi-dependencies]
+multivisor = { version = "*", extras = ["rpc"] }
+
+[feature.demo.tasks]
+demo = "supervisord -c examples/full_example/supervisord_baslid001.conf && supervisord -c examples/full_example/supervisord_lid001.conf && supervisord -c examples/full_example/supervisord_lid002.conf"
+
+[feature.package.tasks]
+build-package = "python -m build"
+upload-package = "twine upload dist/*.whl"
+
+[feature.package.dependencies]
+python-build = "*"
+twine = "*"
+
+[feature.test.dependencies]
+pytest = "*"
+requests = "*"
+
+[feature.test.pypi-dependencies]
+multivisor = { path = ".", editable = true }
+
+[feature.test.tasks]
+test = "pytest"
+
+[feature.lint.dependencies]
+ruff = "*"
+
+[feature.lint.tasks]
+lint = "ruff check"
+
+[environments]
+backend = ["backend"]
+frontend = ["frontend"]
+demo = ["demo"]
+package = ["package"]
+test = ["backend", "test"]
+lint = { features = ["lint"], no-default-feature = true }

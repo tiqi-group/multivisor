@@ -10,7 +10,7 @@
 [![Python Versions][pypi-python-versions]](https://pypi.python.org/pypi/multivisor)
 [![Pypi status][pypi-status]](https://pypi.python.org/pypi/multivisor)
 ![License][license]
-[![Build Status][build]](https://travis-ci.org/guy881/multivisor)
+[![Build Status][build]](https://github.com/tiagocoutinho/multivisor/actions/workflows/ci.yml)
 
 A centralized supervisor UI (Web & CLI)
 
@@ -176,6 +176,14 @@ as flask sessions module needs some secret value to create secure session.
 You can generate some random hash easily using python:
 `python -c 'import os; import binascii; print(binascii.hexlify(os.urandom(32)))'`
 
+#### Circus links
+
+Set `MULTIVISOR_CIRCUS_URL` in the web server environment to display links
+to process GUIs from a Circus service registry. Use the registry's base URL
+(for example, `http://circus.example`). The registry matches the supervisor host
+and process name. Multivisor still shows processes when their mapping is
+missing or the registry is unavailable.
+
 ### CLI
 
 The multivisor CLI is an optional component which can be installed with:
@@ -250,58 +258,15 @@ The `multivisor-cli` runs a
 [prompt-toolkit](http://python-prompt-toolkit.rtfd.io) based console.
 
 The frontend is based on [vue](https://vuejs.org/) +
-[vuex](https://vuex.vuejs.org/) + [vuetify](https://vuetifyjs.com/).
+[pinia](https://pinia.vuejs.org/) + [vuetify](https://vuetifyjs.com/).
 
 # Development
 
-## Build & Install
-
-```bash
-
-# install frontend
-npm install
-
-# build for production with minification
-npm run build
-
-# install backend
-pip install -e .
-
-```
-
-## Run
-
-```bash
-# serve at localhost:22000
-multivisor -c multivisor.conf
-```
-
-Start a browser pointing to [localhost:22000](http://localhost:22000)
-
-## Development mode
-
-You can run the backend using the webpack dev server to facilitate your
-development cycle:
-
-First, start multivisor (which listens on 22000 by default):
-
-```bash
-python -m multivisor.server.web -c multivisor.conf
-```
-
-Now, in another console, run the webpack dev server (it will
-transfer the requests between the browser and multivisor):
-
-``` bash
-npm run dev
-```
-
-That's it. If you modify `App.vue` for example, you should see the changes
-directly on your browser.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 
 [pypi-python-versions]: https://img.shields.io/pypi/pyversions/multivisor.svg
 [pypi-version]: https://img.shields.io/pypi/v/multivisor.svg
 [pypi-status]: https://img.shields.io/pypi/status/multivisor.svg
 [license]: https://img.shields.io/pypi/l/multivisor.svg
-[build]: https://travis-ci.org/guy881/multivisor.svg?branch=develop
+[build]: https://github.com/tiagocoutinho/multivisor/actions/workflows/ci.yml/badge.svg?branch=develop
